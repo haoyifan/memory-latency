@@ -9,8 +9,26 @@ Simply run `make` in the main folder of the project.
 ### Using malloc
 ```
 ./memtest
+Usage: ./memtest [OPTIONS]
+Options:
+  -l, --line-size       Size of a cache line in B (default 64)
+  -a, --accesses        Number of memory accesses for each memory size (default 10000000)
+  -s, --stride          Stride between two consecutive memory accesses in B (default 512)
+  -m, --max-size        Maximum size of tested memory in MiB (default 1024)
+  -f, --forward         Forward memory scan (default backward)
+  -i, --index           Index-based memory scan (default pointer-based)
+  -c, --concurrent      Run the test on two concurrent threads
+  -p, --huge-page	Run the test with huge page
+  -v, --pmc		Run the test with PMC data
+
+```
+Example output when using huge page and when PMC is collected 
+```
+
+Use huge page
+Use PMC
 Running backward pointer-based scan on one thread.
-Cache line size 64 B, max memory size 1024 MiB.
+Cache line size 64 B, max memory size 8192 MiB.
 Performing 10000000 accesses per size.
 
 Thread, Mem size (MiB), Access latency (ns)

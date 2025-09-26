@@ -5,7 +5,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#include <sys/mman.h>
+
+#include <fcntl.h>      // for O_RDWR, O_CREAT
+#include <sys/mman.h>   // for mmap, munmap
+#include <sys/stat.h>   // for ftruncate, file modes
+#include <unistd.h>     // for close, ftruncate
+#include <linux/perf_event.h>
+#include <sys/syscall.h>
+#include <sys/ioctl.h>
+#include <stdint.h>
 
 #define DEFAULT_ACCESSES 10000000
 #define WARMUP_ACCESSES 10000000
@@ -24,6 +32,9 @@ static int opt_forward = 0;
 static int opt_index_based = 0;
 static int opt_concurrent = 0;
 static int opt_huge_pages = 0;
+static int opt_use_pmc = 0;
+int fd_tlb;
+int fd_ins;
 static struct option long_options[] = {
 	{"line-size", optional_argument, 0, 'l'},
 	{"accesses", optional_argument, 0, 'a'},
@@ -35,6 +46,54 @@ static struct option long_options[] = {
 	{"huge-pages", optional_argument, 0, 't'},
 	{0, 0, 0, 0}
 };
+
+/*
+ * PMC related functions 
+ */
+
+static long perf_event_open(struct perf_event_attr *attr, pid_t pid, int cpu,
+                            int group_fd, unsigned long flags) {
+    return syscall(__NR_perf_event_open, attr, pid, cpu, group_fd, flags);
+}
+
+static int open_dtlb_load_miss_counter(void) {
+    struct perf_event_attr pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.type = PERF_TYPE_HW_CACHE;
+    pe.size = sizeof(pe);
+    // DTLB + READ + MISS
+    pe.config = (PERF_COUNT_HW_CACHE_DTLB) |
+                ((uint64_t)PERF_COUNT_HW_CACHE_OP_READ << 8) |
+                ((uint64_t)PERF_COUNT_HW_CACHE_RESULT_MISS << 16);
+    pe.exclude_kernel = 1;   // user-space only
+    pe.exclude_hv = 1;
+    pe.disabled = 0;         // start counting immediately
+    return perf_event_open(&pe, /*this thread*/0, /*any cpu*/-1, -1, 0);
+}
+
+static int open_instructions_counter(void) {
+    struct perf_event_attr pe;
+    memset(&pe, 0, sizeof(pe));
+    pe.type = PERF_TYPE_HARDWARE;
+    pe.size = sizeof(pe);
+    pe.config = PERF_COUNT_HW_INSTRUCTIONS;
+    pe.exclude_kernel = 1;
+    pe.exclude_hv = 1;
+    pe.disabled = 0;
+    return perf_event_open(&pe, 0, -1, -1, 0);
+}
+
+static uint64_t read_counter(int fd) {
+    uint64_t val = 0;
+    if (read(fd, &val, sizeof(val)) != sizeof(val)) {
+        perror("read");
+    }
+    return val;
+}
+
+/*
+ * Original program
+ */
 
 static void usage(const char *prog)
 {
@@ -49,6 +108,7 @@ static void usage(const char *prog)
 		"  -i, --index		Index-based memory scan (default pointer-based)\n"
 		"  -c, --concurrent	Run the test on two concurrent threads\n"
 		"  -t, --huge-pages	Use huge page allocations\n",
+		"  -v, --pmc		Run the test with PMC data\n",
 		prog, DEFAULT_CACHE_LINE_SIZE, DEFAULT_ACCESSES, DEFAULT_STRIDE,
 		DEFAULT_MAX_SIZE / (1024 * 1024));
 
@@ -60,7 +120,7 @@ static void parse_command_line(int argc, char **argv)
 	int option_index, c;
 
 	for (;;) {
-		c = getopt_long(argc, argv, "l:a:s:m:fict", long_options,
+		c = getopt_long(argc, argv, "l:a:s:m:fictv", long_options,
 				&option_index);
 		if (c == -1)
 			break;
@@ -89,6 +149,10 @@ static void parse_command_line(int argc, char **argv)
 			break;
 		case 't':
 			opt_huge_pages = 1;
+			break;
+		case 'v':
+			opt_use_pmc = 1;
+			printf("Use PMC\n");
 			break;
 		default:
 			usage(argv[0]);
@@ -195,9 +259,17 @@ static void compute_backward_pointers(char *mem, unsigned long size)
 	}
 }
 
-static double pointer_scan(char *mem)
+static double pointer_scan(char *mem, double *tlbMissRate)
 {
 	void **ptr = (void **)&mem[0];
+	unsigned long tlb, ins;
+	uint64_t tlb_start, tlb_end;
+	uint64_t ins_start, ins_end;
+	
+	if (opt_use_pmc) {
+		tlb_start = read_counter(fd_tlb);
+		ins_start = read_counter(fd_ins);
+	}
 
 	struct timespec start;
 	if (clock_gettime(CLOCK_MONOTONIC, &start)) {
@@ -215,21 +287,40 @@ static double pointer_scan(char *mem)
 		exit(1);
 	}
 
+	if (opt_use_pmc) {
+		tlb_end = read_counter(fd_tlb);
+		ins_end = read_counter(fd_ins);
+	}
+
 	use_value(*(long *)ptr);
 
 	unsigned long elapsed = (stop.tv_sec - start.tv_sec)
 				* 1000000000
 				+ stop.tv_nsec - start.tv_nsec;
+	if (opt_use_pmc) {
+		tlb = tlb_end - tlb_start;
+		ins = ins_end - ins_start;
+		ins = ins == 0 ? 1 : ins;
+		*tlbMissRate = tlb * 1.0 / ins * 100; 
+	}
 
 	return (double)elapsed / opt_accesses;
 }
 
-static double index_scan(char *mem, unsigned long size)
+static double index_scan(char *mem, unsigned long size, double *tlbMissRate)
 {
 	unsigned noffsets = opt_stride / opt_line_sz;
 	unsigned long nreads = size / opt_stride;
 	unsigned long repetitions =
 		(opt_accesses - 1) / (nreads * noffsets) + 1;
+	unsigned long tlb, ins;
+	uint64_t tlb_start, tlb_end;
+	uint64_t ins_start, ins_end;
+	
+	if (opt_use_pmc) {
+		tlb_start = read_counter(fd_tlb);
+		ins_start = read_counter(fd_ins);
+	}
 
 	struct timespec start;
 	if (clock_gettime(CLOCK_MONOTONIC, &start)) {
@@ -253,6 +344,11 @@ static double index_scan(char *mem, unsigned long size)
 			strerror(errno));
 		exit(1);
 	}
+	
+	if (opt_use_pmc) {
+		tlb_end = read_counter(fd_tlb);
+		ins_end = read_counter(fd_ins);
+	}
 
 	use_value(total);
 
@@ -260,11 +356,17 @@ static double index_scan(char *mem, unsigned long size)
 				* 1000000000
 				+ stop.tv_nsec - start.tv_nsec;
 	unsigned long accesses = repetitions * noffsets * nreads;
+	if (opt_use_pmc) {
+		tlb = tlb_end - tlb_start;
+		ins = ins_end - ins_start;
+		ins = ins == 0 ? 1 : ins;
+		*tlbMissRate = tlb * 1.0 / ins * 100; 
+	}
 
 	return (double)elapsed / accesses;
 }
 
-static double scan(long id, char *mem, unsigned long size)
+static double scan(long id, char *mem, unsigned long size, double *tlbMissRate)
 {
 	if (!opt_index_based) {
 		if (opt_forward)
@@ -281,9 +383,9 @@ static double scan(long id, char *mem, unsigned long size)
 
 	double latency;
 	if (opt_index_based)
-		latency = index_scan(mem, size);
+		latency = index_scan(mem, size, tlbMissRate);
 	else
-		latency = pointer_scan(mem);
+		latency = pointer_scan(mem, tlbMissRate);
 
 	if (opt_concurrent) {
 		/* Wait for other thread to complete the test */
@@ -317,16 +419,29 @@ static void *run_test(void *arg)
 		}
 	}
 
+	if (opt_use_pmc) {
+		fd_tlb = open_dtlb_load_miss_counter();
+   		if (fd_tlb < 0) { perror("open DTLB miss"); exit(1); }
+    		fd_ins = open_instructions_counter();
+    		if (fd_ins < 0) { perror("open instructions"); exit(1); }
+	}
+
 	warmup_memory(mem, opt_max_size);
 
 	unsigned long size;
 	for (size = MIN_SIZE < opt_stride ? opt_stride : MIN_SIZE;
 	     size <= opt_max_size;
 	     size = step(size)) {
-		double latency = scan(id, mem, size);
+		double tlbMissRate = 0.0;
+		double latency = scan(id, mem, size, &tlbMissRate);
 
-		printf("%ld, %.5f, %.3f\n", id, (double)size / (1024 * 1024),
-		       latency);
+		printf("%ld, %.5f, %.3f, %.3f%%\n", id, (double)size / (1024 * 1024),
+		       latency, tlbMissRate);
+	}
+
+	if (opt_use_pmc) {
+		close(fd_ins);
+		close(fd_tlb);
 	}
 
 	if (opt_huge_pages)
@@ -351,7 +466,7 @@ int main(int argc, char *argv[])
 		printf("Using Huge Pages.\n");
 	printf("Performing %lu accesses per size.\n\n", opt_accesses);
 
-	printf("Thread, Mem size (MiB), Access latency (ns)\n");
+	printf("Thread, Mem size (MiB), Access latency (ns), TLB miss rate\n");
 
 	if (opt_concurrent) {
 		if (pthread_create(&sec_thread, NULL, run_test, (void *)1)) {
